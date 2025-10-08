@@ -16,6 +16,7 @@ members = [
     "execpolicy",
     "file-search",
     "git-tooling",
+    "ffi",
     "linux-sandbox",
     "login",
     "mcp-client",

@@ -1145,6 +1145,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-ffi"
+version = "0.0.0"
+dependencies = [
+ "codex-common",
+ "codex-core",
+ "codex-login",
+ "codex-protocol",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "codex-file-search"
 version = "0.0.0"
 dependencies = [

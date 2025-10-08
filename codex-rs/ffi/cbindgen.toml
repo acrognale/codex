@@ -1,0 +1,13 @@
+language = "C"
+pragma_once = true
+include_guard = "CODEX_FFI_H"
+
+[parse]
+expand = ["codex-ffi"]
+
+[export]
+exclude = ["RuntimeState"]
+item_types = ["functions", "typedefs", "structs", "enums"]
+
+[fn]
+must_use = "MUST_USE"
