@@ -98,6 +98,10 @@ char *codex_runtime_list_sessions_with(struct CodexRuntimeHandle *runtime_handle
                                        int32_t page_size,
                                        const struct CodexRuntimeOverrides *overrides);
 
+char *codex_runtime_generate_completion(struct CodexRuntimeHandle *runtime_handle,
+                                        const char *prompt_text,
+                                        const struct CodexRuntimeOverrides *overrides);
+
 char *codex_builtin_approval_presets_json(void);
 
 char *codex_builtin_model_presets_json(void);

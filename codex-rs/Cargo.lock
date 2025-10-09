@@ -1151,12 +1151,14 @@ dependencies = [
  "codex-common",
  "codex-core",
  "codex-login",
+ "codex-otel",
  "codex-protocol",
  "pretty_assertions",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-stream",
 ]
 
 [[package]]

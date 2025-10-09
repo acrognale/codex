@@ -7,11 +7,17 @@ use codex_core::ConversationManager;
 use codex_core::ConversationsPage;
 use codex_core::Cursor;
 use codex_core::RolloutRecorder;
+use codex_core::content_items_to_text;
 use codex_core::config::Config;
 use codex_core::config::ConfigOverrides;
 use codex_core::config::ConfigToml;
 use codex_core::config::find_codex_home;
 use codex_core::config::load_config_as_toml;
+use codex_core::terminal;
+use codex_core::ModelClient;
+use codex_core::Prompt;
+use codex_core::ResponseEvent;
+use codex_otel::otel_event_manager::OtelEventManager;
 use codex_core::protocol::AskForApproval;
 use codex_core::protocol::Event;
 use codex_core::protocol::EventMsg;
@@ -27,11 +33,13 @@ use codex_protocol::ConversationId;
 use codex_protocol::config_types::ReasoningEffort;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::ReasoningItemReasoningSummary;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::InputMessageKind;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::USER_MESSAGE_BEGIN;
+use tokio_stream::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -97,6 +105,12 @@ struct SessionListPage {
     next_cursor: Option<String>,
     num_scanned_files: usize,
     reached_scan_cap: bool,
+}
+
+#[derive(Serialize)]
+struct CompletionResponse {
+    text: String,
+    reasoning: Option<String>,
 }
 
 #[repr(C)]
@@ -1143,6 +1157,180 @@ pub unsafe extern "C" fn codex_runtime_list_sessions_with(
         },
         Err(err) => {
             set_last_error(format!("failed to serialize result: {err}"));
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn codex_runtime_generate_completion(
+    runtime_handle: *mut CodexRuntimeHandle,
+    prompt_text: *const c_char,
+    overrides: *const CodexRuntimeOverrides,
+) -> *mut c_char {
+    clear_last_error();
+
+    let runtime_state = match runtime_state_from_handle(runtime_handle) {
+        Ok(state) => state,
+        Err(err) => {
+            set_last_error(err);
+            return ptr::null_mut();
+        }
+    };
+
+    let prompt = match string_from_ptr(prompt_text) {
+        Ok(value) => value.to_owned(),
+        Err(err) => {
+            set_last_error(err);
+            return ptr::null_mut();
+        }
+    };
+
+    if prompt.trim().is_empty() {
+        set_last_error("prompt was empty".to_string());
+        return ptr::null_mut();
+    }
+
+    let config_overrides = overrides_from_ptr(overrides);
+    let config = match load_config_with_overrides(&runtime_state, config_overrides) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            set_last_error(err);
+            return ptr::null_mut();
+        }
+    };
+
+    let auth_manager = Arc::clone(&runtime_state.auth_manager);
+    let completion = match runtime_state.runtime.block_on(async move {
+        let config = Arc::new(config);
+        let conversation_id = ConversationId::new();
+        let prompt_text = prompt;
+
+        let auth_snapshot = auth_manager.auth();
+        let account_id = auth_snapshot
+            .as_ref()
+            .and_then(|auth| auth.get_account_id());
+        let auth_mode = auth_snapshot.as_ref().map(|auth| auth.mode);
+
+        let otel_event_manager = OtelEventManager::new(
+            conversation_id,
+            config.model.as_str(),
+            config.model_family.slug.as_str(),
+            account_id,
+            auth_mode,
+            config.otel.log_user_prompt,
+            terminal::user_agent(),
+        );
+
+        let client = ModelClient::new(
+            config.clone(),
+            Some(auth_manager.clone()),
+            otel_event_manager,
+            config.model_provider.clone(),
+            config.model_reasoning_effort,
+            config.model_reasoning_summary,
+            conversation_id,
+        );
+
+        let mut prompt_payload = Prompt::default();
+        prompt_payload.base_instructions_override = config.base_instructions.clone();
+        prompt_payload.input.push(ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText { text: prompt_text }],
+        });
+
+        let mut stream = client
+            .stream(&prompt_payload)
+            .await
+            .map_err(|err| format!("failed to stream completion: {err}"))?;
+
+        let mut assistant_responses: Vec<String> = Vec::new();
+        let mut reasoning_parts: Vec<String> = Vec::new();
+        let mut reasoning_delta_buffer = String::new();
+        let mut delta_fallback = String::new();
+
+        while let Some(event) = stream.next().await {
+            let event = event.map_err(|err| format!("stream error: {err}"))?;
+            match event {
+                ResponseEvent::OutputItemDone(item) => match item {
+                    ResponseItem::Message { role, content, .. } if role == "assistant" => {
+                        if let Some(text) = content_items_to_text(&content) {
+                            if !text.is_empty() {
+                                assistant_responses.push(text);
+                            }
+                        }
+                    }
+                    ResponseItem::Reasoning { summary, .. } => {
+                        let mut texts = Vec::new();
+                        for ReasoningItemReasoningSummary::SummaryText { text } in summary {
+                            if !text.is_empty() {
+                                texts.push(text);
+                            }
+                        }
+                        if !texts.is_empty() {
+                            reasoning_parts.push(texts.join("\n"));
+                        }
+                    }
+                    _ => {}
+                },
+                ResponseEvent::OutputTextDelta(delta) => {
+                    if !delta.is_empty() {
+                        delta_fallback.push_str(&delta);
+                    }
+                }
+                ResponseEvent::ReasoningSummaryDelta(delta)
+                | ResponseEvent::ReasoningContentDelta(delta) => {
+                    if !delta.is_empty() {
+                        reasoning_delta_buffer.push_str(&delta);
+                    }
+                }
+                ResponseEvent::ReasoningSummaryPartAdded => {
+                    reasoning_delta_buffer.push('\n');
+                }
+                ResponseEvent::Completed { .. } => break,
+                _ => {}
+            }
+        }
+
+        if !reasoning_delta_buffer.trim().is_empty() {
+            reasoning_parts.push(reasoning_delta_buffer);
+        }
+
+        let text = if assistant_responses.is_empty() {
+            if delta_fallback.is_empty() {
+                return Err("model returned no assistant message".to_string());
+            }
+            delta_fallback
+        } else {
+            assistant_responses.join("\n")
+        };
+
+        let reasoning = if reasoning_parts.is_empty() {
+            None
+        } else {
+            Some(reasoning_parts.join("\n"))
+        };
+
+        Ok::<CompletionResponse, String>(CompletionResponse { text, reasoning })
+    }) {
+        Ok(payload) => payload,
+        Err(err) => {
+            set_last_error(err);
+            return ptr::null_mut();
+        }
+    };
+
+    match serde_json::to_string(&completion) {
+        Ok(json) => match CString::new(json) {
+            Ok(cstring) => cstring.into_raw(),
+            Err(_) => {
+                set_last_error("completion JSON contained NUL byte".to_string());
+                ptr::null_mut()
+            }
+        },
+        Err(err) => {
+            set_last_error(format!("failed to serialize completion: {err}"));
             ptr::null_mut()
         }
     }
