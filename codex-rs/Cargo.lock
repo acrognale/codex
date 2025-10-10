@@ -1808,9 +1808,15 @@ dependencies = [
 name = "codex-gpui-prototype"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "codex-core",
+ "codex-protocol",
  "gpui",
  "gpui-component",
+ "serde_json",
+ "time",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

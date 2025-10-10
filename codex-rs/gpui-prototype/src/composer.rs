@@ -153,9 +153,9 @@ impl Render for ComposerBar {
                         "⌘⏎ send · Esc cancel · Shift+Enter new line",
                     ))
                     .child(
-                    ButtonGroup::new("composer-actions")
-                        .compact()
-                        .children([
+                        ButtonGroup::new("composer-actions")
+                            .compact()
+                            .children([
                                 Button::new("compose-cancel")
                                     .label("Cancel")
                                     .ghost()

@@ -83,14 +83,12 @@ impl Render for ConversationPane {
             meta_parts.push(record.subtitle.clone());
         }
 
-        let mut info_block = v_flex()
-            .gap_0()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(header_theme.foreground)
-                    .child(SharedString::from(record.title.clone())),
-            );
+        let mut info_block = v_flex().gap_0().child(
+            div()
+                .text_sm()
+                .text_color(header_theme.foreground)
+                .child(SharedString::from(record.title.clone())),
+        );
 
         if !meta_parts.is_empty() {
             info_block = info_block.child(

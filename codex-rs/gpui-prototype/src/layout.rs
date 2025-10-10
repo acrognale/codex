@@ -22,8 +22,7 @@ impl RootLayout {
         controller: Entity<AppController>,
     ) -> Entity<Self> {
         let sidebar = SessionSidebar::new(controller.clone(), cx);
-        let conversation =
-            ConversationPane::new(window, controller.clone(), cx);
+        let conversation = ConversationPane::new(window, controller.clone(), cx);
 
         let controller_for_subscription = controller.clone();
 

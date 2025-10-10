@@ -108,14 +108,11 @@ impl Render for SessionSidebar {
         let active_workspace = controller.active_workspace().cloned();
 
         let header_content = {
-            let mut container = v_flex()
-                .gap_2()
-                .items_start()
-                .child(
-                    Icon::from(IconName::Folder)
-                        .with_size(theme.radius)
-                        .text_color(theme.sidebar_accent_foreground),
-                );
+            let mut container = v_flex().gap_2().items_start().child(
+                Icon::from(IconName::Folder)
+                    .with_size(theme.radius)
+                    .text_color(theme.sidebar_accent_foreground),
+            );
 
             if let Some(workspace) = active_workspace.as_ref() {
                 container = container.child(
@@ -154,9 +151,7 @@ impl Render for SessionSidebar {
                             div()
                                 .text_xs()
                                 .text_color(theme.sidebar_foreground.opacity(0.7))
-                                .child(SharedString::from(
-                                    "Choose a folder to connect Codex.",
-                                )),
+                                .child(SharedString::from("Choose a folder to connect Codex.")),
                         ),
                 );
             }
@@ -207,11 +202,13 @@ impl Render for SessionSidebar {
             item
         });
 
-            Sidebar::left()
+        Sidebar::left()
             .width(px(260.))
             .border_width(px(0.))
             .header(header)
-            .child(SidebarGroup::new("Recent Sessions").child(SidebarMenu::new().children(menu_items)))
+            .child(
+                SidebarGroup::new("Recent Sessions").child(SidebarMenu::new().children(menu_items)),
+            )
             .footer(
                 SidebarFooter::new().child(
                     v_flex()

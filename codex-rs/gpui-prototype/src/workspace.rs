@@ -1,3 +1,6 @@
+use std::env;
+use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -47,13 +50,13 @@ impl WorkspaceDirectory {
     }
 
     pub fn upsert(&mut self, entry: WorkspaceEntry) -> WorkspaceId {
-        if let Some(index) = self.entries.iter().position(|existing| existing.path == entry.path)
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|existing| existing.path == entry.path)
         {
             let id = self.entries[index].id;
-            self.entries[index] = WorkspaceEntry {
-                id,
-                ..entry
-            };
+            self.entries[index] = WorkspaceEntry { id, ..entry };
             id
         } else {
             let id = entry.id;
@@ -61,5 +64,16 @@ impl WorkspaceDirectory {
             id
         }
     }
+}
 
+pub fn canonicalize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else if let Ok(canonical) = fs::canonicalize(path) {
+        canonical
+    } else if let Ok(current_dir) = env::current_dir() {
+        current_dir.join(path)
+    } else {
+        path.to_path_buf()
+    }
 }

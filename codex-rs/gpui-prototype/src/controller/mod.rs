@@ -3,9 +3,8 @@ use gpui::Context;
 use gpui::Entity;
 use gpui::EventEmitter;
 use gpui::prelude::*;
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use tracing::error;
 
 use crate::app::AppCommand;
 use crate::app::AppEvent;
@@ -16,7 +15,17 @@ use crate::model::SessionDirectory;
 use crate::model::SessionId;
 use crate::model::SessionListEntry;
 use crate::model::UsageSummary;
-use crate::workspace::{WorkspaceDirectory, WorkspaceEntry, WorkspaceId};
+use crate::runtime::RuntimeContext;
+use crate::runtime::RuntimeOverrides;
+use crate::runtime::SessionListPage;
+use crate::runtime::SessionSummary;
+use crate::runtime::format_timestamp;
+use crate::workspace::WorkspaceDirectory;
+use crate::workspace::WorkspaceEntry;
+use crate::workspace::WorkspaceId;
+use crate::workspace::canonicalize_path;
+
+const SESSION_PAGE_SIZE: usize = 40;
 
 pub struct AppController {
     sessions: Vec<SessionRecord>,
@@ -25,6 +34,8 @@ pub struct AppController {
     next_session_id: usize,
     pub workspaces: WorkspaceDirectory,
     next_workspace_id: usize,
+    runtime: Option<RuntimeContext>,
+    session_next_cursor: Option<String>,
 }
 
 impl EventEmitter<AppEvent> for AppController {}
@@ -36,8 +47,10 @@ impl Default for AppController {
             session_directory: SessionDirectory::default(),
             active_session: None,
             next_session_id: 0,
-             workspaces: WorkspaceDirectory::default(),
-             next_workspace_id: 0,
+            workspaces: WorkspaceDirectory::default(),
+            next_workspace_id: 0,
+            runtime: None,
+            session_next_cursor: None,
         }
     }
 }
@@ -77,9 +90,93 @@ impl AppController {
 
         self.workspaces.select(id);
         self.reset_sessions();
+        self.runtime = None;
+        self.session_next_cursor = None;
         self.rebuild_directory();
 
         cx.emit(AppEvent::StateChanged);
+
+        self.bootstrap_runtime_for_workspace(id, canonical, cx);
+    }
+
+    fn bootstrap_runtime_for_workspace(
+        &mut self,
+        workspace_id: WorkspaceId,
+        workspace_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let controller = cx.weak_entity();
+        let async_cx = cx.to_async();
+
+        async_cx
+            .spawn(async move |cx| {
+                let overrides = RuntimeOverrides::new(Some(workspace_path.clone()));
+                let runtime = match RuntimeContext::new(overrides) {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        error!(
+                            ?workspace_path,
+                            "failed to initialize Codex runtime: {err:#}"
+                        );
+                        return;
+                    }
+                };
+
+                let page = match runtime
+                    .list_sessions_for_workspace(SESSION_PAGE_SIZE, None)
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(err) => {
+                        error!(?workspace_path, "failed to load Codex sessions: {err:#}");
+                        return;
+                    }
+                };
+
+                if let Some(controller) = controller.upgrade() {
+                    let _ = controller.update(cx, |controller, cx| {
+                        if controller.workspaces.selected != Some(workspace_id) {
+                            return;
+                        }
+
+                        controller.runtime = Some(runtime);
+                        controller.session_next_cursor = page.next_cursor.clone();
+                        controller.apply_session_page(page);
+                        cx.emit(AppEvent::StateChanged);
+                    });
+                }
+            })
+            .detach();
+    }
+
+    fn apply_session_page(&mut self, page: SessionListPage) {
+        let Some(workspace_id) = self.workspaces.selected else {
+            return;
+        };
+
+        self.sessions = page
+            .sessions
+            .into_iter()
+            .enumerate()
+            .map(|(index, summary)| {
+                SessionRecord::from_runtime_summary(SessionId(index), workspace_id, summary)
+            })
+            .collect();
+
+        self.next_session_id = self.sessions.len();
+
+        if self
+            .active_session
+            .is_some_and(|current| !self.sessions.iter().any(|record| record.id == current))
+        {
+            self.active_session = None;
+        }
+
+        if self.active_session.is_none() {
+            self.active_session = self.sessions.first().map(|record| record.id);
+        }
+
+        self.rebuild_directory();
     }
 
     fn start_new_session(&mut self, cx: &mut Context<Self>) {
@@ -98,6 +195,8 @@ impl AppController {
             workspace_id: workspace.id,
             conversation: ConversationState::new(session_id),
             usage: UsageSummary::default(),
+            rollout_path: None,
+            conversation_id: None,
         };
 
         self.sessions.insert(0, record);
@@ -191,10 +290,17 @@ impl AppController {
         }
 
         let (title, subtitle) = if self.workspaces.selected_entry().is_some() {
-            (
-                "No conversations yet".to_string(),
-                "Start a new chat to begin.".to_string(),
-            )
+            if self.runtime.is_none() {
+                (
+                    "Loading conversations...".to_string(),
+                    "Fetching recent sessions.".to_string(),
+                )
+            } else {
+                (
+                    "No conversations yet".to_string(),
+                    "Start a new chat to begin.".to_string(),
+                )
+            }
         } else {
             (
                 "No workspace selected".to_string(),
@@ -217,6 +323,7 @@ impl AppController {
         self.sessions.clear();
         self.active_session = None;
         self.next_session_id = 0;
+        self.session_next_cursor = None;
     }
 }
 
@@ -229,6 +336,8 @@ pub struct SessionRecord {
     pub workspace_id: WorkspaceId,
     pub conversation: ConversationState,
     pub usage: UsageSummary,
+    pub rollout_path: Option<PathBuf>,
+    pub conversation_id: Option<String>,
 }
 
 impl SessionRecord {
@@ -246,22 +355,61 @@ impl SessionRecord {
         }
     }
 
+    pub fn from_runtime_summary(
+        id: SessionId,
+        workspace_id: WorkspaceId,
+        summary: SessionSummary,
+    ) -> Self {
+        let SessionSummary {
+            path,
+            preview,
+            timestamp,
+            session_id,
+            workspace_path,
+        } = summary;
+
+        let title = preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(|stem| stem.to_string())
+                    .unwrap_or_else(|| "Session".to_string())
+            });
+
+        let display_timestamp = timestamp
+            .as_ref()
+            .map(|value| format_timestamp(value))
+            .unwrap_or_default();
+
+        let subtitle = if !display_timestamp.is_empty() {
+            display_timestamp.clone()
+        } else if let Some(ref workspace_path) = workspace_path {
+            workspace_path.display().to_string()
+        } else {
+            String::new()
+        };
+
+        Self {
+            id,
+            title,
+            subtitle,
+            timestamp: display_timestamp,
+            workspace_id,
+            conversation: ConversationState::new(id),
+            usage: UsageSummary::default(),
+            rollout_path: Some(path),
+            conversation_id: session_id,
+        }
+    }
+
     pub fn workspace<'a>(
         &'a self,
         directory: &'a WorkspaceDirectory,
     ) -> Option<&'a WorkspaceEntry> {
         directory.entry(self.workspace_id)
-    }
-}
-
-fn canonicalize_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    } else if let Ok(canonical) = fs::canonicalize(path) {
-        canonical
-    } else if let Ok(current_dir) = env::current_dir() {
-        current_dir.join(path)
-    } else {
-        path.to_path_buf()
     }
 }

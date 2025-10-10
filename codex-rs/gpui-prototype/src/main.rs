@@ -6,6 +6,7 @@ mod inspector;
 mod layout;
 mod messages;
 mod model;
+mod runtime;
 mod sidebar;
 mod workspace;
 
