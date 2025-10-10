@@ -17,6 +17,7 @@ members = [
     "file-search",
     "git-tooling",
     "ffi",
+    "gpui-prototype",
     "linux-sandbox",
     "login",
     "mcp-client",
