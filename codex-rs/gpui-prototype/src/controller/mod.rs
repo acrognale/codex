@@ -3,6 +3,9 @@ use gpui::Context;
 use gpui::Entity;
 use gpui::EventEmitter;
 use gpui::prelude::*;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::app::AppCommand;
 use crate::app::AppEvent;
@@ -13,20 +16,35 @@ use crate::model::SessionDirectory;
 use crate::model::SessionId;
 use crate::model::SessionListEntry;
 use crate::model::UsageSummary;
+use crate::workspace::{WorkspaceDirectory, WorkspaceEntry, WorkspaceId};
 
 pub struct AppController {
     sessions: Vec<SessionRecord>,
     pub session_directory: SessionDirectory,
     pub active_session: Option<SessionId>,
     next_session_id: usize,
+    pub workspaces: WorkspaceDirectory,
+    next_workspace_id: usize,
 }
 
 impl EventEmitter<AppEvent> for AppController {}
 
+impl Default for AppController {
+    fn default() -> Self {
+        Self {
+            sessions: Vec::new(),
+            session_directory: SessionDirectory::default(),
+            active_session: None,
+            next_session_id: 0,
+             workspaces: WorkspaceDirectory::default(),
+             next_workspace_id: 0,
+        }
+    }
+}
+
 impl AppController {
     pub fn new(cx: &mut App) -> Entity<Self> {
-        let controller = Self::with_sample_data();
-        cx.new(|_| controller)
+        cx.new(|_| Self::default())
     }
 
     pub fn handle_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
@@ -35,6 +53,7 @@ impl AppController {
             AppCommand::SelectSession(session_id) => self.select_session(session_id, cx),
             AppCommand::SendDraft { text } => self.send_draft(text, cx),
             AppCommand::ClearDraft => self.clear_draft(cx),
+            AppCommand::OpenWorkspace { path } => self.open_workspace(path, cx),
         }
     }
 
@@ -43,43 +62,42 @@ impl AppController {
             .and_then(|id| self.sessions.iter().find(|record| record.id == id))
     }
 
-    fn with_sample_data() -> Self {
-        let sessions = Self::sample_sessions();
-        let active_session = sessions.first().map(|session| session.id);
-        let next_session_id = sessions.len();
+    pub fn active_workspace(&self) -> Option<&WorkspaceEntry> {
+        self.workspaces.selected_entry()
+    }
 
-        let mut controller = Self {
-            sessions,
-            session_directory: SessionDirectory::default(),
-            active_session,
-            next_session_id,
-        };
+    fn open_workspace(&mut self, raw_path: PathBuf, cx: &mut Context<Self>) {
+        let canonical = canonicalize_path(&raw_path);
 
-        controller.rebuild_directory();
-        controller
+        let entry = WorkspaceEntry::new(WorkspaceId(self.next_workspace_id), canonical.clone());
+        let id = self.workspaces.upsert(entry);
+        if id == WorkspaceId(self.next_workspace_id) {
+            self.next_workspace_id += 1;
+        }
+
+        self.workspaces.select(id);
+        self.reset_sessions();
+        self.rebuild_directory();
+
+        cx.emit(AppEvent::StateChanged);
     }
 
     fn start_new_session(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspaces.selected_entry().cloned() else {
+            return;
+        };
+
         let session_id = SessionId(self.next_session_id);
         self.next_session_id += 1;
 
-        let conversation = ConversationState::new(session_id)
-            .with_messages(vec![Message::new(
-                MessageRole::System,
-                "This is a fresh conversation. Type in the composer below to get started.",
-            )])
-            .with_status(Some("Waiting for first message".to_string()));
-
-        let usage = UsageSummary::default().with_context_remaining_percent(100.0);
-
         let record = SessionRecord {
             id: session_id,
-            title: format!("Untitled Chat {}", session_id.0 + 1),
-            subtitle: "Draft conversation ready to start".to_string(),
-            timestamp: "Just now".to_string(),
-            workspace: "current workspace".to_string(),
-            conversation,
-            usage,
+            title: format!("Session {}", session_id.0 + 1),
+            subtitle: workspace.path.display().to_string(),
+            timestamp: String::new(),
+            workspace_id: workspace.id,
+            conversation: ConversationState::new(session_id),
+            usage: UsageSummary::default(),
         };
 
         self.sessions.insert(0, record);
@@ -126,17 +144,7 @@ impl AppController {
             .conversation
             .messages
             .push(Message::new(MessageRole::User, trimmed));
-        record.conversation.messages.push(Message::new(
-            MessageRole::Assistant,
-            "Here's where Codex would craft a response once the runtime is wired in.",
-        ));
-        record.conversation.status = Some("Reply sent just now".to_string());
-        record.timestamp = "Just now".to_string();
-        record.usage.last_turn_tokens = record.usage.last_turn_tokens.saturating_add(412);
-        record.usage.session_total_tokens = record.usage.session_total_tokens.saturating_add(1_720);
-        record.usage.usage_percent = (record.usage.usage_percent + 6.5).min(100.0);
-        record.usage.context_remaining_percent =
-            (record.usage.context_remaining_percent - 6.5).max(0.0);
+        record.conversation.status = None;
 
         self.rebuild_directory();
 
@@ -157,7 +165,7 @@ impl AppController {
             return;
         };
 
-        record.conversation.status = Some("Draft cleared".to_string());
+        record.conversation.status = None;
         self.rebuild_directory();
 
         cx.emit(AppEvent::StateChanged);
@@ -165,101 +173,50 @@ impl AppController {
     }
 
     fn rebuild_directory(&mut self) {
-        self.session_directory.sessions =
-            self.sessions.iter().map(SessionRecord::to_entry).collect();
-        self.session_directory.placeholder = None;
+        self.session_directory.sessions = self
+            .sessions
+            .iter()
+            .map(|session| {
+                let workspace = session.workspace(&self.workspaces);
+                session.to_entry(workspace)
+            })
+            .collect();
+        self.session_directory.placeholder = self.placeholder_entry();
         self.session_directory.selected = self.active_session;
     }
 
-    fn sample_sessions() -> Vec<SessionRecord> {
-        let gpui_messages = vec![
-            Message::new(
-                MessageRole::System,
-                "Codex is connected. Let me know how I can help in this workspace.",
-            ),
-            Message::new(
-                MessageRole::User,
-                "Generate a GPUI layout that mirrors our macOS shell.",
-            ),
-            Message::new(
-                MessageRole::Assistant,
-                "Sure thing! I'll scaffold the sidebar, conversation column, and inspector with Codex-flavoured components so we can iterate on styling.",
-            ),
-            Message::new(
-                MessageRole::Assistant,
-                "Once you're happy with the framing we can swap in the live Codex runtime wiring.",
-            ),
-        ];
+    fn placeholder_entry(&self) -> Option<SessionListEntry> {
+        if !self.sessions.is_empty() {
+            return None;
+        }
 
-        let release_messages = vec![
-            Message::new(
-                MessageRole::User,
-                "Give me a quick summary of our latest release notes.",
-            ),
-            Message::new(
-                MessageRole::Assistant,
-                "Highlights:\n• Native Apply Patch re-entry\n• Improved workspace discovery\n• Experimental GPUI shell",
-            ),
-        ];
+        let (title, subtitle) = if self.workspaces.selected_entry().is_some() {
+            (
+                "No conversations yet".to_string(),
+                "Start a new chat to begin.".to_string(),
+            )
+        } else {
+            (
+                "No workspace selected".to_string(),
+                "Open a folder to connect Codex to your files.".to_string(),
+            )
+        };
 
-        let planning_messages = vec![
-            Message::new(
-                MessageRole::User,
-                "Brainstorm onboarding tweaks for first-run.",
-            ),
-            Message::new(
-                MessageRole::Assistant,
-                "Consider a guided tour, quick start tasks, and inline explanations when users first connect a repo.",
-            ),
-        ];
+        Some(SessionListEntry {
+            id: SessionId(usize::MAX),
+            title,
+            subtitle,
+            timestamp: String::new(),
+            workspace: String::new(),
+            status: None,
+            is_placeholder: true,
+        })
+    }
 
-        vec![
-            SessionRecord {
-                id: SessionId(0),
-                title: "GPUI Shell Mock".to_string(),
-                subtitle: "Sketching Codex desktop in Rust".to_string(),
-                timestamp: "Just now".to_string(),
-                workspace: "macdex-proto".to_string(),
-                conversation: ConversationState::new(SessionId(0))
-                    .with_messages(gpui_messages)
-                    .with_status(Some("Streaming response…".to_string())),
-                usage: UsageSummary::default()
-                    .with_usage_percent(64.0)
-                    .with_last_turn_tokens(1_238)
-                    .with_session_total_tokens(18_440)
-                    .with_context_remaining_percent(36.0),
-            },
-            SessionRecord {
-                id: SessionId(1),
-                title: "Release Notes Review".to_string(),
-                subtitle: "Summarize the 0.44.0 updates".to_string(),
-                timestamp: "16 min ago".to_string(),
-                workspace: "codex-runtime".to_string(),
-                conversation: ConversationState::new(SessionId(1))
-                    .with_messages(release_messages)
-                    .with_status(None),
-                usage: UsageSummary::default()
-                    .with_usage_percent(41.0)
-                    .with_last_turn_tokens(802)
-                    .with_session_total_tokens(11_284)
-                    .with_context_remaining_percent(59.0),
-            },
-            SessionRecord {
-                id: SessionId(2),
-                title: "Workspace planning".to_string(),
-                subtitle: "Draft the onboarding improvements".to_string(),
-                timestamp: "Yesterday".to_string(),
-                workspace: "design-docs".to_string(),
-                conversation: ConversationState::new(SessionId(2))
-                    .with_messages(planning_messages)
-                    .with_status(None),
-                usage: UsageSummary::default()
-                    .with_usage_percent(24.0)
-                    .with_last_turn_tokens(412)
-                    .with_session_total_tokens(7_512)
-                    .with_context_remaining_percent(76.0),
-            },
-        ]
+    fn reset_sessions(&mut self) {
+        self.sessions.clear();
+        self.active_session = None;
+        self.next_session_id = 0;
     }
 }
 
@@ -269,21 +226,42 @@ pub struct SessionRecord {
     pub title: String,
     pub subtitle: String,
     pub timestamp: String,
-    pub workspace: String,
+    pub workspace_id: WorkspaceId,
     pub conversation: ConversationState,
     pub usage: UsageSummary,
 }
 
 impl SessionRecord {
-    fn to_entry(&self) -> SessionListEntry {
+    fn to_entry(&self, workspace: Option<&WorkspaceEntry>) -> SessionListEntry {
         SessionListEntry {
             id: self.id,
             title: self.title.clone(),
             subtitle: self.subtitle.clone(),
             timestamp: self.timestamp.clone(),
-            workspace: self.workspace.clone(),
+            workspace: workspace
+                .map(|entry| entry.name.clone())
+                .unwrap_or_default(),
             status: self.conversation.status.clone(),
             is_placeholder: false,
         }
+    }
+
+    pub fn workspace<'a>(
+        &'a self,
+        directory: &'a WorkspaceDirectory,
+    ) -> Option<&'a WorkspaceEntry> {
+        directory.entry(self.workspace_id)
+    }
+}
+
+fn canonicalize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else if let Ok(canonical) = fs::canonicalize(path) {
+        canonical
+    } else if let Ok(current_dir) = env::current_dir() {
+        current_dir.join(path)
+    } else {
+        path.to_path_buf()
     }
 }

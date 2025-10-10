@@ -7,6 +7,7 @@ mod layout;
 mod messages;
 mod model;
 mod sidebar;
+mod workspace;
 
 use app::launch_app;
 use gpui::Application;

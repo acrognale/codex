@@ -119,8 +119,14 @@ impl Render for ComposerBar {
             self.clear_input(window, cx);
         }
 
+        let has_active_session = {
+            let controller = self.controller.read(cx);
+            controller.active_session.is_some()
+        };
+
         let draft = self.input_state.read(cx).value();
         let draft_is_empty = draft.trim().is_empty();
+        let send_disabled = draft_is_empty || !has_active_session;
 
         v_flex()
             .gap_3()
@@ -147,15 +153,18 @@ impl Render for ComposerBar {
                         "⌘⏎ send · Esc cancel · Shift+Enter new line",
                     ))
                     .child(
-                        ButtonGroup::new("composer-actions")
-                            .compact()
-                            .children([
-                                Button::new("compose-cancel").label("Cancel").ghost(),
+                    ButtonGroup::new("composer-actions")
+                        .compact()
+                        .children([
+                                Button::new("compose-cancel")
+                                    .label("Cancel")
+                                    .ghost()
+                                    .disabled(draft_is_empty),
                                 Button::new("compose-send")
                                     .label("Send")
                                     .primary()
                                     .icon(IconName::ArrowUp)
-                                    .disabled(draft_is_empty),
+                                    .disabled(send_disabled),
                             ])
                             .on_click(cx.listener(
                                 move |view, selection: &Vec<usize>, window, cx| {

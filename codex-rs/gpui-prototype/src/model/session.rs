@@ -43,10 +43,4 @@ impl SessionDirectory {
 
         self.sessions.iter().find(|entry| entry.id == id)
     }
-
-    pub fn active_workspace(&self) -> Option<&str> {
-        self.selected
-            .and_then(|id| self.entry(id))
-            .map(|entry| entry.workspace.as_str())
-    }
 }

@@ -1,4 +1,5 @@
 use crate::model::SessionId;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub enum AppCommand {
@@ -6,6 +7,7 @@ pub enum AppCommand {
     SelectSession(SessionId),
     SendDraft { text: String },
     ClearDraft,
+    OpenWorkspace { path: PathBuf },
 }
 
 #[derive(Clone, Debug)]

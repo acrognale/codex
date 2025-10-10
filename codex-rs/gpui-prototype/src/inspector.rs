@@ -44,6 +44,13 @@ impl Render for InspectorPanel {
             return div().into_any_element();
         };
 
+        let workspace = record.workspace(&controller.workspaces);
+        let workspace_name = workspace
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| "Not set".to_string());
+        let workspace_path = workspace
+            .map(|entry| entry.path.display().to_string())
+            .unwrap_or_default();
         let usage = &record.usage;
         let theme = cx.theme().clone();
         let radius = theme.radius;
@@ -64,7 +71,12 @@ impl Render for InspectorPanel {
                         .label_width(px(120.))
                         .child(
                             SharedString::from("Workspace"),
-                            SharedString::from(record.workspace.clone()),
+                            SharedString::from(workspace_name),
+                            1,
+                        )
+                        .child(
+                            SharedString::from("Location"),
+                            SharedString::from(workspace_path),
                             1,
                         )
                         .child(
