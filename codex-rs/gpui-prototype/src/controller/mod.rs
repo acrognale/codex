@@ -122,10 +122,7 @@ impl AppController {
                     }
                 };
 
-                let page = match runtime
-                    .list_sessions_for_workspace(SESSION_PAGE_SIZE, None)
-                    .await
-                {
+                let page = match runtime.list_sessions_for_workspace(SESSION_PAGE_SIZE, None) {
                     Ok(page) => page,
                     Err(err) => {
                         error!(?workspace_path, "failed to load Codex sessions: {err:#}");

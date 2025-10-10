@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
-use codex_core::AuthManager;
 use codex_core::ConversationItem;
-use codex_core::ConversationManager;
 use codex_core::ConversationsPage;
 use codex_core::Cursor;
 use codex_core::INTERACTIVE_SESSION_SOURCES;
@@ -16,13 +14,14 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::InputMessageKind;
 use codex_protocol::protocol::SessionMetaLine;
-use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::USER_MESSAGE_BEGIN;
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::UtcOffset;
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
+use tokio::runtime::Builder;
+use tokio::runtime::Runtime;
 use tracing::debug;
 use tracing::warn;
 
@@ -33,28 +32,18 @@ pub struct RuntimeContext {
 
 struct RuntimeState {
     codex_home: PathBuf,
-    auth_manager: Arc<AuthManager>,
-    conversation_manager: Arc<ConversationManager>,
+    runtime: Runtime,
     overrides: RuntimeOverrides,
 }
 
 #[derive(Clone, Debug)]
 pub struct RuntimeOverrides {
     pub workspace_path: Option<PathBuf>,
-    pub approval: AskForApproval,
-    pub sandbox: SandboxMode,
 }
-
-use codex_core::protocol::AskForApproval;
-use codex_protocol::config_types::SandboxMode;
 
 impl RuntimeOverrides {
     pub fn new(workspace_path: Option<PathBuf>) -> Self {
-        Self {
-            workspace_path,
-            approval: AskForApproval::OnRequest,
-            sandbox: SandboxMode::WorkspaceWrite,
-        }
+        Self { workspace_path }
     }
 }
 
@@ -63,16 +52,14 @@ impl RuntimeContext {
         let codex_home =
             find_codex_home().context("failed to resolve Codex home directory for runtime")?;
 
-        let auth_manager = AuthManager::shared(codex_home.clone(), false);
-        let conversation_manager = Arc::new(ConversationManager::new(
-            auth_manager.clone(),
-            SessionSource::Cli,
-        ));
+        let runtime = Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("failed to construct background runtime")?;
 
         let state = RuntimeState {
             codex_home,
-            auth_manager,
-            conversation_manager,
+            runtime,
             overrides,
         };
 
@@ -81,38 +68,31 @@ impl RuntimeContext {
         })
     }
 
-    pub fn overrides(&self) -> &RuntimeOverrides {
-        &self.inner.overrides
-    }
-
-    pub fn conversation_manager(&self) -> Arc<ConversationManager> {
-        Arc::clone(&self.inner.conversation_manager)
-    }
-
-    pub fn auth_manager(&self) -> Arc<AuthManager> {
-        Arc::clone(&self.inner.auth_manager)
-    }
-
-    pub async fn list_sessions_page(
+    pub fn list_sessions_page(
         &self,
         page_size: usize,
         cursor: Option<&str>,
     ) -> Result<SessionListPage> {
         let cursor = cursor.map(cursor_from_token).transpose()?;
 
-        let page = RolloutRecorder::list_conversations(
-            &self.inner.codex_home,
-            page_size,
-            cursor.as_ref(),
-            INTERACTIVE_SESSION_SOURCES,
-        )
-        .await
-        .with_context(|| "failed to list Codex sessions")?;
+        let page = self
+            .inner
+            .runtime
+            .block_on(async {
+                RolloutRecorder::list_conversations(
+                    &self.inner.codex_home,
+                    page_size,
+                    cursor.as_ref(),
+                    INTERACTIVE_SESSION_SOURCES,
+                )
+                .await
+            })
+            .with_context(|| "failed to list Codex sessions")?;
 
         Ok(page_to_list_page(page))
     }
 
-    pub async fn list_sessions_for_workspace(
+    pub fn list_sessions_for_workspace(
         &self,
         page_size: usize,
         cursor: Option<&str>,
@@ -121,9 +101,7 @@ impl RuntimeContext {
         let workspace = self.inner.overrides.workspace_path.clone();
 
         loop {
-            let page = self
-                .list_sessions_page(page_size, cursor_token.as_deref())
-                .await?;
+            let page = self.list_sessions_page(page_size, cursor_token.as_deref())?;
             let SessionListPage {
                 mut sessions,
                 next_cursor,
