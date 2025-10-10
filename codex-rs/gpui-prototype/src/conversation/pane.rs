@@ -1,6 +1,6 @@
 use crate::composer::ComposerBar;
 use crate::controller::AppController;
-use crate::messages::render_message;
+use crate::messages::render_entry;
 use gpui::App;
 use gpui::Context;
 use gpui::Entity;
@@ -67,8 +67,13 @@ impl Render for ConversationPane {
         let workspace = record.workspace(&controller.workspaces);
 
         let status_tag = record.conversation.status.clone().map(|status| {
-            Tag::info()
-                .small()
+            let lower = status.to_lowercase();
+            let tag = if lower.contains("fail") || lower.contains("error") {
+                Tag::danger()
+            } else {
+                Tag::info()
+            };
+            tag.small()
                 .rounded(radius)
                 .child(SharedString::from(status))
         });
@@ -138,9 +143,9 @@ impl Render for ConversationPane {
             .children(
                 record
                     .conversation
-                    .messages
+                    .entries
                     .iter()
-                    .map(|message| render_message(message, radius, &theme)),
+                    .map(|entry| render_entry(entry, radius, &theme)),
             )
             .p_4()
             .bg(theme.background)

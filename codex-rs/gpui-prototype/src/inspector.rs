@@ -18,11 +18,13 @@ use gpui_component::scroll::ScrollbarAxis;
 use gpui_component::tag::Tag;
 use gpui_component::v_flex;
 
+#[allow(dead_code)]
 pub struct InspectorPanel {
     controller: Entity<AppController>,
 }
 
 impl InspectorPanel {
+    #[allow(dead_code)]
     pub fn new(controller: Entity<AppController>, cx: &mut App) -> Entity<Self> {
         let controller_for_subscription = controller.clone();
         let controller_for_struct = controller.clone();

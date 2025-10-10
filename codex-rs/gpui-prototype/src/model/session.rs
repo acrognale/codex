@@ -32,6 +32,7 @@ impl SessionDirectory {
         self.placeholder.iter().chain(self.sessions.iter())
     }
 
+    #[allow(dead_code)]
     pub fn entry(&self, id: SessionId) -> Option<&SessionListEntry> {
         if self
             .placeholder

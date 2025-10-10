@@ -9,13 +9,12 @@ use tracing::error;
 use crate::app::AppCommand;
 use crate::app::AppEvent;
 use crate::model::ConversationState;
-use crate::model::Message;
-use crate::model::MessageRole;
 use crate::model::SessionDirectory;
 use crate::model::SessionId;
 use crate::model::SessionListEntry;
 use crate::model::UsageSummary;
 use crate::runtime::RuntimeContext;
+use crate::runtime::RuntimeConversationHandle;
 use crate::runtime::RuntimeOverrides;
 use crate::runtime::SessionListPage;
 use crate::runtime::SessionSummary;
@@ -24,6 +23,9 @@ use crate::workspace::WorkspaceDirectory;
 use crate::workspace::WorkspaceEntry;
 use crate::workspace::WorkspaceId;
 use crate::workspace::canonicalize_path;
+use codex_core::protocol::Event;
+use codex_core::protocol::EventMsg;
+use codex_core::protocol::UserMessageEvent;
 
 const SESSION_PAGE_SIZE: usize = 40;
 
@@ -36,6 +38,10 @@ pub struct AppController {
     next_workspace_id: usize,
     runtime: Option<RuntimeContext>,
     session_next_cursor: Option<String>,
+    active_runtime: Option<RuntimeConversationHandle>,
+    runtime_session_id: Option<SessionId>,
+    active_runtime_generation: Option<u64>,
+    next_runtime_generation: u64,
 }
 
 impl EventEmitter<AppEvent> for AppController {}
@@ -51,6 +57,10 @@ impl Default for AppController {
             next_workspace_id: 0,
             runtime: None,
             session_next_cursor: None,
+            active_runtime: None,
+            runtime_session_id: None,
+            active_runtime_generation: None,
+            next_runtime_generation: 0,
         }
     }
 }
@@ -92,6 +102,9 @@ impl AppController {
         self.reset_sessions();
         self.runtime = None;
         self.session_next_cursor = None;
+        self.active_runtime = None;
+        self.runtime_session_id = None;
+        self.active_runtime_generation = None;
         self.rebuild_directory();
 
         cx.emit(AppEvent::StateChanged);
@@ -139,6 +152,7 @@ impl AppController {
                         controller.runtime = Some(runtime);
                         controller.session_next_cursor = page.next_cursor.clone();
                         controller.apply_session_page(page);
+                        controller.ensure_active_session(cx);
                         cx.emit(AppEvent::StateChanged);
                     });
                 }
@@ -176,6 +190,203 @@ impl AppController {
         self.rebuild_directory();
     }
 
+    fn ensure_active_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active_session {
+            self.start_session_runtime(session_id, cx);
+        } else {
+            self.active_runtime = None;
+            self.runtime_session_id = None;
+            self.active_runtime_generation = None;
+        }
+    }
+
+    fn start_session_runtime(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        if self.runtime_session_id == Some(session_id) && self.active_runtime.is_some() {
+            return;
+        }
+
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+
+        let Some(record_index) = self
+            .sessions
+            .iter()
+            .position(|record| record.id == session_id)
+        else {
+            return;
+        };
+
+        let rollout_path = match self.sessions[record_index].rollout_path.clone() {
+            Some(path) => path,
+            None => {
+                let conversation = &mut self.sessions[record_index].conversation;
+                conversation.clear();
+                conversation.status = Some("No transcript for this session yet.".to_string());
+                self.rebuild_directory();
+                cx.emit(AppEvent::StateChanged);
+                return;
+            }
+        };
+
+        let conversation = &mut self.sessions[record_index].conversation;
+        conversation.clear();
+        conversation.status = Some("Loading conversation…".to_string());
+        self.rebuild_directory();
+        cx.emit(AppEvent::StateChanged);
+
+        let generation = self.next_runtime_generation;
+        self.next_runtime_generation += 1;
+        self.active_runtime_generation = Some(generation);
+        self.active_runtime = None;
+
+        let controller = cx.weak_entity();
+        let async_cx = cx.to_async();
+
+        async_cx
+            .spawn(async move |cx| {
+                let session = match runtime.resume_conversation(&rollout_path) {
+                    Ok(session) => session,
+                    Err(err) => {
+                        error!(
+                            ?rollout_path,
+                            "failed to resume Codex conversation: {err:#}"
+                        );
+                        if let Some(controller) = controller.upgrade() {
+                            let _ = controller.update(cx, |controller, cx| {
+                                controller.handle_runtime_error(
+                                    session_id,
+                                    generation,
+                                    format!("Failed to resume conversation: {err}"),
+                                );
+                                cx.emit(AppEvent::StateChanged);
+                            });
+                        }
+                        return;
+                    }
+                };
+
+                let (handle, mut events) = session.into_parts();
+
+                if let Some(controller) = controller.upgrade() {
+                    let _ = controller.update(cx, |controller, cx| {
+                        controller.install_runtime_handle(session_id, generation, handle);
+                        cx.emit(AppEvent::StateChanged);
+                    });
+                }
+
+                while let Some(event) = events.recv().await {
+                    if let Some(controller) = controller.upgrade() {
+                        let continue_stream = controller
+                            .update(cx, |controller, cx| {
+                                controller.apply_runtime_event(session_id, generation, event, cx)
+                            })
+                            .unwrap_or(false);
+
+                        if !continue_stream {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+
+                if let Some(controller) = controller.upgrade() {
+                    let _ = controller.update(cx, |controller, _| {
+                        if controller.active_runtime_generation == Some(generation) {
+                            controller.active_runtime = None;
+                            controller.runtime_session_id = None;
+                            controller.active_runtime_generation = None;
+                        }
+                    });
+                }
+            })
+            .detach();
+    }
+
+    fn install_runtime_handle(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+        handle: RuntimeConversationHandle,
+    ) {
+        if self.active_runtime_generation != Some(generation) {
+            return;
+        }
+        if self.active_session != Some(session_id) {
+            return;
+        }
+
+        self.active_runtime = Some(handle.clone());
+        self.runtime_session_id = Some(session_id);
+
+        if let Some(record) = self
+            .sessions
+            .iter_mut()
+            .find(|record| record.id == session_id)
+        {
+            if record.conversation.status.as_deref() == Some("Loading conversation…") {
+                record.conversation.status = Some("Replaying conversation…".to_string());
+            }
+        }
+
+        self.rebuild_directory();
+    }
+
+    fn handle_runtime_error(&mut self, session_id: SessionId, generation: u64, message: String) {
+        if self.active_runtime_generation != Some(generation) {
+            return;
+        }
+
+        if let Some(record) = self
+            .sessions
+            .iter_mut()
+            .find(|record| record.id == session_id)
+        {
+            record.conversation.status = Some(message);
+        }
+
+        self.active_runtime = None;
+        self.runtime_session_id = None;
+        self.active_runtime_generation = None;
+        self.rebuild_directory();
+    }
+
+    fn apply_runtime_event(
+        &mut self,
+        session_id: SessionId,
+        generation: u64,
+        event: Event,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.active_runtime_generation != Some(generation) {
+            return false;
+        }
+
+        let Some(record) = self
+            .sessions
+            .iter_mut()
+            .find(|record| record.id == session_id)
+        else {
+            return false;
+        };
+
+        if let EventMsg::SessionConfigured(configured) = &event.msg {
+            record.conversation_id = Some(configured.session_id.to_string());
+            record.rollout_path = Some(configured.rollout_path.clone());
+            // Clear the temporary loading banner once we have real data.
+            record.conversation.status = None;
+        }
+
+        if let Some(summary) = record.conversation.apply_event(&event.msg, false) {
+            record.usage = summary;
+        }
+
+        self.rebuild_directory();
+        cx.emit(AppEvent::StateChanged);
+        true
+    }
+
     fn start_new_session(&mut self, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspaces.selected_entry().cloned() else {
             return;
@@ -201,6 +412,8 @@ impl AppController {
         self.rebuild_directory();
 
         cx.emit(AppEvent::StateChanged);
+
+        self.ensure_active_session(cx);
     }
 
     fn select_session(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
@@ -216,6 +429,8 @@ impl AppController {
         self.rebuild_directory();
 
         cx.emit(AppEvent::StateChanged);
+
+        self.ensure_active_session(cx);
     }
 
     fn send_draft(&mut self, text: String, cx: &mut Context<Self>) {
@@ -236,10 +451,12 @@ impl AppController {
             return;
         };
 
-        record
-            .conversation
-            .messages
-            .push(Message::new(MessageRole::User, trimmed));
+        let event = EventMsg::UserMessage(UserMessageEvent {
+            message: trimmed.to_string(),
+            kind: None,
+            images: None,
+        });
+        let _ = record.conversation.apply_event(&event, false);
         record.conversation.status = None;
 
         self.rebuild_directory();
@@ -321,6 +538,9 @@ impl AppController {
         self.active_session = None;
         self.next_session_id = 0;
         self.session_next_cursor = None;
+        self.active_runtime = None;
+        self.runtime_session_id = None;
+        self.active_runtime_generation = None;
     }
 }
 

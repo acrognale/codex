@@ -4,16 +4,27 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
+use codex_core::AuthManager;
+use codex_core::CodexConversation;
 use codex_core::ConversationItem;
+use codex_core::ConversationManager;
 use codex_core::ConversationsPage;
 use codex_core::Cursor;
 use codex_core::INTERACTIVE_SESSION_SOURCES;
 use codex_core::RolloutRecorder;
+use codex_core::config::Config;
+use codex_core::config::ConfigOverrides;
+use codex_core::config::ConfigToml;
 use codex_core::config::find_codex_home;
+use codex_core::config::load_config_as_toml;
+use codex_core::protocol::Event;
+use codex_core::protocol::EventMsg;
+use codex_core::protocol::Op;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::InputMessageKind;
 use codex_protocol::protocol::SessionMetaLine;
+use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::USER_MESSAGE_BEGIN;
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -22,7 +33,11 @@ use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::unbounded_channel;
 use tracing::debug;
+use tracing::error;
 use tracing::warn;
 
 #[derive(Clone)]
@@ -34,6 +49,8 @@ struct RuntimeState {
     codex_home: PathBuf,
     runtime: Runtime,
     overrides: RuntimeOverrides,
+    auth_manager: Arc<AuthManager>,
+    conversation_manager: Arc<ConversationManager>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,10 +74,18 @@ impl RuntimeContext {
             .build()
             .context("failed to construct background runtime")?;
 
+        let auth_manager = AuthManager::shared(codex_home.clone(), false);
+        let conversation_manager = Arc::new(ConversationManager::new(
+            auth_manager.clone(),
+            SessionSource::Cli,
+        ));
+
         let state = RuntimeState {
             codex_home,
             runtime,
             overrides,
+            auth_manager,
+            conversation_manager,
         };
 
         Ok(Self {
@@ -136,6 +161,147 @@ impl RuntimeContext {
             }
         }
     }
+
+    pub fn resume_conversation(&self, rollout_path: &Path) -> Result<RuntimeSession> {
+        if rollout_path.as_os_str().is_empty() {
+            return Err(anyhow::anyhow!("rollout path was empty"));
+        }
+
+        let config = self.load_config()?;
+        let state = Arc::clone(&self.inner);
+        let path = rollout_path.to_path_buf();
+
+        let resumed = state
+            .runtime
+            .block_on(state.conversation_manager.resume_conversation_from_rollout(
+                config,
+                path.clone(),
+                Arc::clone(&state.auth_manager),
+            ))
+            .with_context(|| {
+                format!(
+                    "failed to resume Codex conversation from {}",
+                    path.display()
+                )
+            })?;
+
+        let conversation = resumed.conversation;
+        let initial = resumed.session_configured;
+
+        let (event_tx, event_rx) = unbounded_channel();
+        // Seed the stream with the captured SessionConfigured event so consumers can
+        // hydrate history via `initial_messages`.
+        let initial_event = Event {
+            id: "session-configured".to_string(),
+            msg: EventMsg::SessionConfigured(initial),
+        };
+        let _ = event_tx.send(initial_event);
+
+        spawn_event_forwarder(
+            Arc::clone(&state),
+            Arc::clone(&conversation),
+            event_tx.clone(),
+        );
+
+        Ok(RuntimeSession {
+            state,
+            conversation,
+            events: event_rx,
+        })
+    }
+
+    fn load_config(&self) -> Result<Config> {
+        let toml = self
+            .inner
+            .runtime
+            .block_on(load_config_as_toml(&self.inner.codex_home))
+            .with_context(|| "failed to read Codex config")?;
+        let config_toml: ConfigToml = toml
+            .try_into()
+            .map_err(|err| anyhow::anyhow!("failed to parse config: {err}"))?;
+
+        let overrides = self.config_overrides();
+        Config::load_from_base_config_with_overrides(
+            config_toml,
+            overrides,
+            self.inner.codex_home.clone(),
+        )
+        .with_context(|| "failed to materialize Codex config")
+    }
+
+    fn config_overrides(&self) -> ConfigOverrides {
+        let mut overrides = ConfigOverrides::default();
+
+        if let Some(cwd) = self.inner.overrides.workspace_path.clone() {
+            overrides.cwd = Some(cwd);
+        }
+
+        overrides
+    }
+}
+
+pub struct RuntimeSession {
+    state: Arc<RuntimeState>,
+    conversation: Arc<CodexConversation>,
+    events: UnboundedReceiver<Event>,
+}
+
+impl RuntimeSession {
+    pub fn into_parts(self) -> (RuntimeConversationHandle, UnboundedReceiver<Event>) {
+        let RuntimeSession {
+            state,
+            conversation,
+            events,
+        } = self;
+
+        let handle = RuntimeConversationHandle {
+            state: Arc::clone(&state),
+            conversation: Arc::clone(&conversation),
+        };
+
+        (handle, events)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct RuntimeConversationHandle {
+    state: Arc<RuntimeState>,
+    conversation: Arc<CodexConversation>,
+}
+
+#[allow(dead_code)]
+impl RuntimeConversationHandle {
+    pub fn submit(&self, op: Op) {
+        let conversation = Arc::clone(&self.conversation);
+        self.state.runtime.spawn(async move {
+            if let Err(err) = conversation.submit(op).await {
+                error!(?err, "failed to submit Codex operation");
+            }
+        });
+    }
+}
+
+fn spawn_event_forwarder(
+    state: Arc<RuntimeState>,
+    conversation: Arc<CodexConversation>,
+    event_tx: UnboundedSender<Event>,
+) {
+    state.runtime.spawn(async move {
+        loop {
+            match conversation.next_event().await {
+                Ok(event) => {
+                    if event_tx.send(event).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    error!(?err, "conversation event stream ended");
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[derive(Clone, Debug)]
